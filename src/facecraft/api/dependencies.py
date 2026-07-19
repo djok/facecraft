@@ -7,6 +7,7 @@ from functools import lru_cache
 
 from facecraft.processing.processor import PhotoProcessor
 from facecraft.core.config import settings
+from facecraft.core.retention import SweepReport, sweep_once
 
 
 # Global state
@@ -83,19 +84,15 @@ def get_output_dir() -> Path:
     return output_dir
 
 
-def cleanup_old_files(max_age_hours: int = 24):
-    """Clean up old files from upload and output directories."""
-    import os
+def cleanup_old_files(max_age_hours: Optional[int] = None) -> "SweepReport":
+    """
+    Clean up old files from the upload and output directories.
 
-    now = time.time()
-    max_age_seconds = max_age_hours * 3600
+    Thin wrapper kept for backwards compatibility; the implementation lives in
+    :mod:`facecraft.core.retention`, which -- unlike the original version of
+    this function -- also removes the job directories left empty by the
+    deletion, and is driven periodically rather than only at startup.
 
-    for directory in [settings.upload_dir, settings.output_dir]:
-        if not directory.exists():
-            continue
-
-        for file_path in directory.rglob("*"):
-            if file_path.is_file():
-                file_age = now - file_path.stat().st_mtime
-                if file_age > max_age_seconds:
-                    file_path.unlink()
+    Passing ``None`` uses ``settings.cleanup_age_hours``. Blocking call.
+    """
+    return sweep_once(max_age_hours)

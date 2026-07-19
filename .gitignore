@@ -63,3 +63,7 @@ Thumbs.db
 
 # Jupyter
 .ipynb_checkpoints/
+
+# Deployment secrets: the production env file. nginx holds no key material,
+# so there is no rendered key map to ignore any more.
+deploy/.env

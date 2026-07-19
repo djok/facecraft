@@ -214,7 +214,9 @@ All settings use the `FACECRAFT_` prefix and can be passed via `-e` flags or an 
 | `FACECRAFT_UPLOAD_DIR` | `/app/uploads` | Directory for uploaded files |
 | `FACECRAFT_OUTPUT_DIR` | `/app/processed` | Directory for processed output |
 | `FACECRAFT_MAX_UPLOAD_SIZE_MB` | `20` | Maximum upload file size in MB |
-| `FACECRAFT_CLEANUP_AGE_HOURS` | `24` | Auto-delete files older than N hours |
+| `FACECRAFT_CLEANUP_AGE_HOURS` | `24` | Delete processed output older than N hours (`0` = never) |
+| `FACECRAFT_CLEANUP_INTERVAL_MINUTES` | `60` | How often the retention sweep runs (`0` = never) |
+| `FACECRAFT_CLEANUP_ENABLED` | `true` | Master switch for the retention reaper |
 
 ### Limits
 
@@ -228,7 +230,10 @@ All settings use the `FACECRAFT_` prefix and can be passed via `-e` flags or an 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `FACECRAFT_CORS_ORIGINS` | `*` | Allowed CORS origins (comma-separated) |
-| `FACECRAFT_API_KEY` | (none) | Optional API key for authentication |
+| `FACECRAFT_API_KEY` | (none) | Optional single API key, bound to the default tenant |
+| `FACECRAFT_API_KEYS` | (none) | Optional `tenant:key,tenant:key` map. Enables per-tenant job isolation |
+| `FACECRAFT_API_KEYS_FILE` | (none) | Optional path to a JSON key file (mounted secret) |
+| `FACECRAFT_PROTECT_DOCS` | `true` | Require the key for `/docs` and `/openapi.json` when auth is on |
 
 ## Bundled Models
 

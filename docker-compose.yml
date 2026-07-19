@@ -19,9 +19,23 @@ services:
     image: djok/facecraft:cpu
     ports:
       - "8000:8000"
+    # Job artefacts are personal data with a lifetime of minutes and no reason
+    # to outlive the container. tmpfs keeps them off persistent storage
+    # entirely and caps their size, so a retention failure surfaces as a loud
+    # ENOSPC instead of quietly filling the disk. See deploy/docker-compose.prod.yml.
+    tmpfs:
+      - /app/uploads:mode=0700,uid=1000,gid=1000,size=256m
+      - /app/processed:mode=0700,uid=1000,gid=1000,size=512m
+    # Models are the one thing here that must NOT be ephemeral: they are large,
+    # the container cannot re-download them offline, and the retention sweep
+    # explicitly refuses to run against a root that contains them. Docker seeds
+    # this volume from the image's /app/models on first start.
+    #
+    # Caveat: a named volume is never re-seeded. After rebuilding or pulling an
+    # image with updated models, remove it (`docker compose down -v`) or the
+    # container keeps serving the previous ones.
     volumes:
-      - uploads:/app/uploads
-      - processed:/app/processed
+      - models:/app/models
     environment:
       # Bind address (always 0.0.0.0 inside container)
       FACECRAFT_HOST: "0.0.0.0"
@@ -33,6 +47,22 @@ services:
       FACECRAFT_DEVICE: "cpu"
       # Logging level (DEBUG, INFO, WARNING, ERROR)
       FACECRAFT_LOG_LEVEL: "INFO"
+      # --- Retention -------------------------------------------------------
+      # How old an output must be before the sweeper deletes it, and how often
+      # the sweeper runs. The sweep used to happen once at startup only, so on
+      # a long-lived container nothing was ever actually deleted.
+      FACECRAFT_CLEANUP_AGE_HOURS: "${FACECRAFT_CLEANUP_AGE_HOURS:-24}"
+      FACECRAFT_CLEANUP_INTERVAL_MINUTES: "${FACECRAFT_CLEANUP_INTERVAL_MINUTES:-60}"
+      FACECRAFT_CLEANUP_ENABLED: "${FACECRAFT_CLEANUP_ENABLED:-true}"
+      # --- Authentication / tenant isolation (ALL OPTIONAL) ----------------
+      # Unset by default so `docker run djok/facecraft:cpu` still works with no
+      # configuration whatsoever: no keys means no auth and a single implicit
+      # default tenant. All three sources are merged; a blank value is treated
+      # as unset. See .env.example for the accepted formats.
+      FACECRAFT_API_KEY: "${FACECRAFT_API_KEY:-}"
+      FACECRAFT_API_KEYS: "${FACECRAFT_API_KEYS:-}"
+      FACECRAFT_API_KEYS_FILE: "${FACECRAFT_API_KEYS_FILE:-}"
+      FACECRAFT_PROTECT_DOCS: "${FACECRAFT_PROTECT_DOCS:-true}"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
       interval: 30s
@@ -40,6 +70,8 @@ services:
       start_period: 180s
       retries: 3
     restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
 
   facecraft-gpu:
     profiles: [gpu]
@@ -49,9 +81,23 @@ services:
     image: djok/facecraft:gpu
     ports:
       - "8000:8000"
+    # Job artefacts are personal data with a lifetime of minutes and no reason
+    # to outlive the container. tmpfs keeps them off persistent storage
+    # entirely and caps their size, so a retention failure surfaces as a loud
+    # ENOSPC instead of quietly filling the disk. See deploy/docker-compose.prod.yml.
+    tmpfs:
+      - /app/uploads:mode=0700,uid=1000,gid=1000,size=256m
+      - /app/processed:mode=0700,uid=1000,gid=1000,size=512m
+    # Models are the one thing here that must NOT be ephemeral: they are large,
+    # the container cannot re-download them offline, and the retention sweep
+    # explicitly refuses to run against a root that contains them. Docker seeds
+    # this volume from the image's /app/models on first start.
+    #
+    # Caveat: a named volume is never re-seeded. After rebuilding or pulling an
+    # image with updated models, remove it (`docker compose down -v`) or the
+    # container keeps serving the previous ones.
     volumes:
-      - uploads:/app/uploads
-      - processed:/app/processed
+      - models:/app/models
     environment:
       # Bind address (always 0.0.0.0 inside container)
       FACECRAFT_HOST: "0.0.0.0"
@@ -63,6 +109,22 @@ services:
       FACECRAFT_DEVICE: "auto"
       # Logging level (DEBUG, INFO, WARNING, ERROR)
       FACECRAFT_LOG_LEVEL: "INFO"
+      # --- Retention -------------------------------------------------------
+      # How old an output must be before the sweeper deletes it, and how often
+      # the sweeper runs. The sweep used to happen once at startup only, so on
+      # a long-lived container nothing was ever actually deleted.
+      FACECRAFT_CLEANUP_AGE_HOURS: "${FACECRAFT_CLEANUP_AGE_HOURS:-24}"
+      FACECRAFT_CLEANUP_INTERVAL_MINUTES: "${FACECRAFT_CLEANUP_INTERVAL_MINUTES:-60}"
+      FACECRAFT_CLEANUP_ENABLED: "${FACECRAFT_CLEANUP_ENABLED:-true}"
+      # --- Authentication / tenant isolation (ALL OPTIONAL) ----------------
+      # Unset by default so `docker run djok/facecraft:cpu` still works with no
+      # configuration whatsoever: no keys means no auth and a single implicit
+      # default tenant. All three sources are merged; a blank value is treated
+      # as unset. See .env.example for the accepted formats.
+      FACECRAFT_API_KEY: "${FACECRAFT_API_KEY:-}"
+      FACECRAFT_API_KEYS: "${FACECRAFT_API_KEYS:-}"
+      FACECRAFT_API_KEYS_FILE: "${FACECRAFT_API_KEYS_FILE:-}"
+      FACECRAFT_PROTECT_DOCS: "${FACECRAFT_PROTECT_DOCS:-true}"
       # NVIDIA runtime configuration (also set in Dockerfile, repeated for clarity)
       NVIDIA_VISIBLE_DEVICES: "all"
       NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
@@ -81,6 +143,10 @@ services:
       retries: 3
     restart: unless-stopped
 
+# Only `models` is persistent. The former `uploads` and `processed` named
+# volumes are deliberately gone: they outlived the container and nothing ever
+# emptied them, which is the accumulation this release fixes. Both profiles
+# share this volume because only one of them runs at a time (they bind the same
+# port) and both images ship the same model files.
 volumes:
-  uploads:
-  processed:
+  models:

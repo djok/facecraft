@@ -45,7 +45,24 @@ class Settings(BaseSettings):
     upload_dir: Path = Field(default=Path("/app/uploads"), alias="FACECRAFT_UPLOAD_DIR")
     output_dir: Path = Field(default=Path("/app/processed"), alias="FACECRAFT_OUTPUT_DIR")
     max_upload_size_mb: int = Field(default=20, alias="FACECRAFT_MAX_UPLOAD_SIZE_MB")
+
+    # Retention. Outputs are portraits of real people; they are kept only long
+    # enough for the client to download them. Set cleanup_age_hours or
+    # cleanup_interval_minutes to 0, or cleanup_enabled to false, to keep files
+    # forever (the pre-1.1 behaviour).
+    #
+    # The default stays at the 24h the README has always documented. The
+    # behaviour change in this release is that retention is now actually
+    # ENFORCED -- the sweep runs periodically instead of once at process start,
+    # and it removes the empty job directories it leaves behind. Shortening the
+    # window as well would stack a second, silent change onto every stranger
+    # running the public image, where too-short retention destroys output
+    # mid-workflow with no volume mount and no recovery. Deployments handling
+    # personal data should set a shorter value explicitly;
+    # deploy/docker-compose.prod.yml sets 6h.
     cleanup_age_hours: int = Field(default=24, alias="FACECRAFT_CLEANUP_AGE_HOURS")
+    cleanup_interval_minutes: int = Field(default=60, alias="FACECRAFT_CLEANUP_INTERVAL_MINUTES")
+    cleanup_enabled: bool = Field(default=True, alias="FACECRAFT_CLEANUP_ENABLED")
 
     # Performance
     max_concurrent_jobs: int = Field(default=4, alias="FACECRAFT_MAX_CONCURRENT_JOBS")
@@ -53,7 +70,25 @@ class Settings(BaseSettings):
 
     # Security
     cors_origins: str = Field(default="*", alias="FACECRAFT_CORS_ORIGINS")
+
+    # Authentication is opt-in: with none of the three settings below, the API
+    # is unauthenticated and every request is attributed to the default tenant.
+    # That is what makes a bare `docker run djok/facecraft:cpu` work.
+    #
+    # api_key       -- single scalar key, bound to the default tenant.
+    #                  The pre-existing setting; unchanged in meaning.
+    # api_keys      -- "tenant:key,tenant:key" for multi-tenant deployments.
+    # api_keys_file -- path to a JSON key file (mounted secret).
+    #
+    # See facecraft.core.apikeys for the accepted formats. All three are merged.
     api_key: Optional[str] = Field(default=None, alias="FACECRAFT_API_KEY")
+    api_keys: Optional[str] = Field(default=None, alias="FACECRAFT_API_KEYS")
+    api_keys_file: Optional[Path] = Field(default=None, alias="FACECRAFT_API_KEYS_FILE")
+
+    # Require a key for /docs and /openapi.json when authentication is enabled.
+    # They are never required when authentication is disabled, and /health and
+    # /ready are never protected at all (they are container probes).
+    protect_docs: bool = Field(default=True, alias="FACECRAFT_PROTECT_DOCS")
 
     model_config = {
         "env_file": ".env",

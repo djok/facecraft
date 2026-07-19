@@ -1,17 +1,13 @@
 """Image processing endpoints."""
 
 import time
-import uuid
 import shutil
 import base64
-import json
 from pathlib import Path
-from typing import Optional
 
 from fastapi import APIRouter, File, UploadFile, HTTPException, Form, Depends
 from fastapi.responses import FileResponse
 
-from facecraft.api.schemas.requests import ProcessingOptionsRequest
 from facecraft.api.schemas.responses import (
     ProcessResponse,
     ProcessResult,
@@ -20,10 +16,33 @@ from facecraft.api.schemas.responses import (
     BatchResultItem,
 )
 from facecraft.api.dependencies import get_processor, get_upload_dir, get_output_dir
+from facecraft.api.auth import get_tenant_id
+from facecraft.core.tenancy import (
+    is_contained,
+    job_dir_for_write,
+    new_job_id,
+    resolve_job_dir,
+    safe_component,
+    safe_stem,
+)
 from facecraft.processing.processor import PhotoProcessor
-from facecraft.core.config import settings
 
 router = APIRouter(prefix="/api/v1", tags=["processing"])
+
+ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+
+def _first_file(directory: Path, pattern: str) -> Path | None:
+    """
+    Return the first matching file in `directory`, deterministically.
+
+    `glob` yields in arbitrary (filesystem) order; sorting makes repeated
+    downloads of the same job return the same bytes.
+    """
+    if not directory.is_dir():
+        return None
+    matches = sorted(p for p in directory.glob(pattern) if p.is_file())
+    return matches[0] if matches else None
 
 
 @router.post("/process", response_model=ProcessResponse)
@@ -42,6 +61,7 @@ async def process_single_photo(
     processor: PhotoProcessor = Depends(get_processor),
     upload_dir: Path = Depends(get_upload_dir),
     output_dir: Path = Depends(get_output_dir),
+    tenant_id: str = Depends(get_tenant_id),
 ):
     """
     Process a single photo.
@@ -66,37 +86,50 @@ async def process_single_photo(
     - Job ID for downloading results
     - Processing statistics
     - Download URLs for PNG and JPG versions
+
+    Output is stored under the caller's tenant namespace; the returned job_id
+    is only resolvable by the same tenant.
     """
     start_time = time.time()
-    job_id = str(uuid.uuid4())[:8]
+    job_id = new_job_id()
 
     # Validate file
     if not file.filename:
         raise HTTPException(status_code=400, detail="No file provided")
 
-    allowed_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.webp'}
-    file_ext = Path(file.filename).suffix.lower()
-    if file_ext not in allowed_extensions:
+    file_ext = Path(file.filename.replace("\\", "/")).suffix.lower()
+    if file_ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
-            detail=f"Invalid format. Allowed: {', '.join(allowed_extensions)}"
+            detail=f"Invalid format. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}",
         )
 
+    # The uploaded filename is attacker-controlled and is used to build both the
+    # upload path and the output filename. Reduce it to a safe stem first: a
+    # name like "../../../app/models/x.png" passes the extension check but must
+    # never reach the filesystem verbatim.
+    stem = safe_stem(file.filename)
+
     # Save uploaded file
-    upload_path = upload_dir / f"{job_id}_{file.filename}"
+    upload_path = upload_dir / f"{job_id}_{stem}{file_ext}"
     try:
         with open(upload_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to save file: {e}")
 
-    # Prepare output paths
-    job_output_dir = output_dir / job_id
-    job_output_dir.mkdir(parents=True, exist_ok=True)
-    output_path = job_output_dir / f"{Path(file.filename).stem}.png"
+    # Prepare output paths: <output_dir>/tenants/<tenant_id>/<job_id>/
+    try:
+        job_output_dir = job_dir_for_write(output_dir, tenant_id, job_id)
+    except (ValueError, OSError) as e:
+        upload_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"Failed to allocate job: {e}")
+
+    output_path = job_output_dir / f"{stem}.png"
 
     # Create processing options
     from facecraft.processing.processor import ProcessingOptions
+
     options = ProcessingOptions(
         width=width,
         height=height,
@@ -106,7 +139,7 @@ async def process_single_photo(
         enhance_face=enhance_face,
         enhance_fidelity=enhance_fidelity,
         enhance_photo=True,
-        max_jpeg_size_kb=99
+        max_jpeg_size_kb=99,
     )
 
     # Process image
@@ -114,6 +147,7 @@ async def process_single_photo(
         result = processor.process_image(str(upload_path), str(output_path), options)
     except Exception as e:
         upload_path.unlink(missing_ok=True)
+        shutil.rmtree(job_output_dir, ignore_errors=True)
         raise HTTPException(status_code=500, detail=f"Processing failed: {e}")
 
     # Cleanup upload
@@ -123,18 +157,22 @@ async def process_single_photo(
     processing_time = int((time.time() - start_time) * 1000)
 
     if not result.success:
-        error_messages = {
-            "no_face_detected": "No face could be detected in the image"
-        }
+        # Nothing usable was produced; do not leave an empty job directory
+        # behind for the retention sweep to find.
+        shutil.rmtree(job_output_dir, ignore_errors=True)
+
+        error_messages = {"no_face_detected": "No face could be detected in the image"}
         return ProcessResponse(
             success=False,
             job_id=job_id,
             processing_time_ms=processing_time,
             error=result.error,
-            error_message=error_messages.get(result.error, result.error)
+            error_message=error_messages.get(result.error, result.error),
         )
 
-    # Build response
+    # Build response. URL shape is unchanged: the client fetches
+    # GET {base}{png_url} verbatim with the same API key, and the tenant is
+    # re-derived from that key on the download request.
     response = ProcessResponse(
         success=True,
         job_id=job_id,
@@ -142,12 +180,14 @@ async def process_single_photo(
         result=ProcessResult(
             face_detected=result.face_detected,
             face_count=result.face_count,
-            face_position=FacePosition(**result.face_position) if result.face_position else None,
+            face_position=FacePosition(**result.face_position)
+            if result.face_position
+            else None,
             output_size={"width": width, "height": height},
-            file_size_bytes=result.file_size_bytes
+            file_size_bytes=result.file_size_bytes,
         ),
         png_url=f"/api/v1/download/{job_id}/png" if result.png_path else None,
-        jpg_url=f"/api/v1/download/{job_id}/jpg" if result.jpg_path else None
+        jpg_url=f"/api/v1/download/{job_id}/jpg" if result.jpg_path else None,
     )
 
     # Add base64 if requested
@@ -167,15 +207,17 @@ async def process_quick(
     file: UploadFile = File(...),
     size: int = Form(default=648),
     processor: PhotoProcessor = Depends(get_processor),
+    tenant_id: str = Depends(get_tenant_id),
 ):
     """
     Quick processing with sensible defaults.
 
     Returns the processed image directly (PNG format).
     Ideal for simple integrations.
-    """
-    import tempfile
 
+    Nothing is persisted, so there is no job to own -- but the endpoint still
+    requires a resolvable tenant so that auth applies uniformly.
+    """
     # Validate file
     if not file.filename:
         raise HTTPException(status_code=400, detail="No file provided")
@@ -185,12 +227,13 @@ async def process_quick(
 
     # Create processing options
     from facecraft.processing.processor import ProcessingOptions
+
     options = ProcessingOptions(
         width=size,
         height=size,
         use_oval_mask=True,
         enhance_face=True,
-        enhance_photo=True
+        enhance_photo=True,
     )
 
     # Process
@@ -204,6 +247,7 @@ async def process_quick(
 
     # Return PNG directly
     from fastapi.responses import Response
+
     return Response(content=png_bytes, media_type="image/png")
 
 
@@ -211,7 +255,8 @@ async def process_quick(
 async def download_processed_photo(
     job_id: str,
     format: str,
-    output_dir: Path = Depends(get_output_dir)
+    output_dir: Path = Depends(get_output_dir),
+    tenant_id: str = Depends(get_tenant_id),
 ):
     """
     Download processed photo.
@@ -219,44 +264,99 @@ async def download_processed_photo(
     **Parameters:**
     - **job_id**: Job ID from processing response
     - **format**: "png" or "jpg"
-    """
-    job_output_dir = output_dir / job_id
 
-    if not job_output_dir.exists():
+    A job that exists but belongs to another tenant returns 404, not 403:
+    telling the caller "this exists, you may not have it" is an existence
+    oracle over other tenants' job ids, which is exactly what namespacing is
+    meant to remove.
+    """
+    if format not in ("png", "jpg"):
+        raise HTTPException(status_code=400, detail="Invalid format. Use 'png' or 'jpg'")
+
+    job_output_dir = resolve_job_dir(output_dir, tenant_id, job_id)
+    if job_output_dir is None:
         raise HTTPException(status_code=404, detail="Job not found")
 
     if format == "png":
-        png_files = list(job_output_dir.glob("*.png"))
-        if not png_files:
+        png_file = _first_file(job_output_dir, "*.png")
+        if png_file is None:
             raise HTTPException(status_code=404, detail="PNG file not found")
-        return FileResponse(png_files[0], media_type="image/png")
+        return FileResponse(png_file, media_type="image/png")
 
-    elif format == "jpg":
-        jpg_dir = job_output_dir / "jpg"
-        jpg_files = list(jpg_dir.glob("*.jpg")) if jpg_dir.exists() else []
-        if not jpg_files:
-            raise HTTPException(status_code=404, detail="JPG file not found")
-        return FileResponse(jpg_files[0], media_type="image/jpeg")
+    jpg_file = _first_file(job_output_dir / "jpg", "*.jpg")
+    if jpg_file is None:
+        raise HTTPException(status_code=404, detail="JPG file not found")
+    return FileResponse(jpg_file, media_type="image/jpeg")
 
-    else:
+
+@router.get("/download/{job_id}/{name}/{format}")
+async def download_batch_item(
+    job_id: str,
+    name: str,
+    format: str,
+    output_dir: Path = Depends(get_output_dir),
+    tenant_id: str = Depends(get_tenant_id),
+):
+    """
+    Download one item from a batch job.
+
+    **Parameters:**
+    - **job_id**: Batch job ID
+    - **name**: Per-file directory name from the batch response download_url
+    - **format**: "png" or "jpg"
+
+    This route previously did not exist: /process/batch handed out
+    `/api/v1/download/{job_id}/{stem}/png`, which matched no route and always
+    404'd. Same ownership rule as the single-file download.
+    """
+    if format not in ("png", "jpg"):
         raise HTTPException(status_code=400, detail="Invalid format. Use 'png' or 'jpg'")
+
+    job_output_dir = resolve_job_dir(output_dir, tenant_id, job_id)
+    if job_output_dir is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    # `name` comes from the URL and is a path component; re-sanitise it rather
+    # than trusting that it round-tripped from our own response unmodified. The
+    # containment check is on top of the regex, for the same reason every other
+    # path in this module has one: a regex cannot see a symlink.
+    item_dir = job_output_dir / safe_component(name)
+    if not item_dir.is_dir() or not is_contained(item_dir, output_dir):
+        raise HTTPException(status_code=404, detail="Job item not found")
+
+    if format == "png":
+        png_file = _first_file(item_dir, "*.png")
+        if png_file is None:
+            raise HTTPException(status_code=404, detail="PNG file not found")
+        return FileResponse(png_file, media_type="image/png")
+
+    jpg_file = _first_file(item_dir / "jpg", "*.jpg")
+    if jpg_file is None:
+        raise HTTPException(status_code=404, detail="JPG file not found")
+    return FileResponse(jpg_file, media_type="image/jpeg")
 
 
 @router.delete("/jobs/{job_id}")
 async def cleanup_job(
     job_id: str,
-    output_dir: Path = Depends(get_output_dir)
+    output_dir: Path = Depends(get_output_dir),
+    tenant_id: str = Depends(get_tenant_id),
 ):
     """
     Delete job files to free up space.
 
     **Parameters:**
     - **job_id**: Job ID to delete
-    """
-    job_output_dir = output_dir / job_id
 
-    if job_output_dir.exists():
-        shutil.rmtree(job_output_dir)
+    Deleting another tenant's job is indistinguishable from deleting a job that
+    never existed -- same 200 and same message the endpoint has always
+    returned for an unknown id, so the existing client is unaffected and no
+    information leaks.
+    """
+    job_output_dir = resolve_job_dir(output_dir, tenant_id, job_id)
+
+    if job_output_dir is not None:
+        shutil.rmtree(job_output_dir, ignore_errors=True)
         return {"message": f"Job {job_id} deleted"}
 
     return {"message": f"Job {job_id} not found"}
@@ -271,6 +371,7 @@ async def process_batch(
     processor: PhotoProcessor = Depends(get_processor),
     upload_dir: Path = Depends(get_upload_dir),
     output_dir: Path = Depends(get_output_dir),
+    tenant_id: str = Depends(get_tenant_id),
 ):
     """
     Process multiple photos at once.
@@ -285,58 +386,87 @@ async def process_batch(
     - Overall success/failure counts
     """
     start_time = time.time()
-    job_id = str(uuid.uuid4())[:8]
-    results = []
+    job_id = new_job_id()
+    results: list[BatchResultItem] = []
+
+    try:
+        job_output_dir = job_dir_for_write(output_dir, tenant_id, job_id)
+    except (ValueError, OSError) as e:
+        raise HTTPException(status_code=500, detail=f"Failed to allocate job: {e}")
 
     from facecraft.processing.processor import ProcessingOptions
+
     options = ProcessingOptions(
         width=width,
         height=height,
         use_oval_mask=True,
         enhance_face=True,
         enhance_photo=True,
-        max_jpeg_size_kb=99
+        max_jpeg_size_kb=99,
     )
 
     for idx, file in enumerate(files):
+        # Index-prefixed so two uploads with the same (or same-sanitised) name
+        # cannot land in the same per-item directory and overwrite each other.
+        stem = safe_stem(file.filename)
+        file_ext = Path((file.filename or "").replace("\\", "/")).suffix.lower()
+        if file_ext not in ALLOWED_EXTENSIONS:
+            results.append(
+                BatchResultItem(
+                    filename=file.filename or "",
+                    success=False,
+                    error="invalid_format",
+                    error_message=(
+                        f"Invalid format. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}"
+                    ),
+                )
+            )
+            continue
+
+        item_name = f"{idx}_{stem}"
+        upload_path = upload_dir / f"{job_id}_{item_name}{file_ext}"
+
         try:
-            # Save file
-            upload_path = upload_dir / f"{job_id}_{idx}_{file.filename}"
             with open(upload_path, "wb") as buffer:
                 shutil.copyfileobj(file.file, buffer)
 
-            # Process
-            file_output_dir = output_dir / job_id / Path(file.filename).stem
+            file_output_dir = job_output_dir / item_name
             file_output_dir.mkdir(parents=True, exist_ok=True)
-            output_path = file_output_dir / f"{Path(file.filename).stem}.png"
+            output_path = file_output_dir / f"{stem}.png"
 
             result = processor.process_image(str(upload_path), str(output_path), options)
 
             item = BatchResultItem(
-                filename=file.filename,
+                filename=file.filename or "",
                 success=result.success,
                 error=result.error if not result.success else None,
-                error_message=result.error if not result.success else None
+                error_message=result.error if not result.success else None,
             )
 
             if result.success:
-                item.download_url = f"/api/v1/download/{job_id}/{Path(file.filename).stem}/png"
+                item.download_url = f"/api/v1/download/{job_id}/{item_name}/png"
+            else:
+                shutil.rmtree(file_output_dir, ignore_errors=True)
 
             results.append(item)
 
-            # Cleanup upload
-            upload_path.unlink(missing_ok=True)
-
         except Exception as e:
-            results.append(BatchResultItem(
-                filename=file.filename,
-                success=False,
-                error="processing_error",
-                error_message=str(e)
-            ))
+            results.append(
+                BatchResultItem(
+                    filename=file.filename or "",
+                    success=False,
+                    error="processing_error",
+                    error_message=str(e),
+                )
+            )
+        finally:
+            upload_path.unlink(missing_ok=True)
 
     processing_time = int((time.time() - start_time) * 1000)
     successful = sum(1 for r in results if r.success)
+
+    if successful == 0:
+        shutil.rmtree(job_output_dir, ignore_errors=True)
 
     return BatchResponse(
         job_id=job_id,
@@ -344,5 +474,5 @@ async def process_batch(
         successful=successful,
         failed=len(files) - successful,
         processing_time_ms=processing_time,
-        results=results
+        results=results,
     )
